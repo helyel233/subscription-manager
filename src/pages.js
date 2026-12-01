@@ -1,3 +1,6 @@
+import { createLunarModule } from './lunar.js';
+import { CATEGORY_SEPARATOR_REGEX } from './dashboard.js';
+
 // 暗黑模式公共样式与初始化脚本（所有页面共用，偏好存储在浏览器 localStorage）
 const DARK_MODE_SNIPPET = `
 <style id="darkModeStyle">
@@ -940,230 +943,12 @@ ${DARK_MODE_SNIPPET}</head>
   </div>
 
   <script>
-    // 农历转换工具函数 - 前端版本
-    const lunarCalendar = {
-      // 农历数据 (1900-2100年)
-      lunarInfo: [
-        0x04bd8, 0x04ae0, 0x0a570, 0x054d5, 0x0d260, 0x0d950, 0x16554, 0x056a0, 0x09ad0, 0x055d2, // 1900-1909
-        0x04ae0, 0x0a5b6, 0x0a4d0, 0x0d250, 0x1d255, 0x0b540, 0x0d6a0, 0x0ada2, 0x095b0, 0x14977, // 1910-1919
-        0x04970, 0x0a4b0, 0x0b4b5, 0x06a50, 0x06d40, 0x1ab54, 0x02b60, 0x09570, 0x052f2, 0x04970, // 1920-1929
-        0x06566, 0x0d4a0, 0x0ea50, 0x06e95, 0x05ad0, 0x02b60, 0x186e3, 0x092e0, 0x1c8d7, 0x0c950, // 1930-1939
-        0x0d4a0, 0x1d8a6, 0x0b550, 0x056a0, 0x1a5b4, 0x025d0, 0x092d0, 0x0d2b2, 0x0a950, 0x0b557, // 1940-1949
-        0x06ca0, 0x0b550, 0x15355, 0x04da0, 0x0a5b0, 0x14573, 0x052b0, 0x0a9a8, 0x0e950, 0x06aa0, // 1950-1959
-        0x0aea6, 0x0ab50, 0x04b60, 0x0aae4, 0x0a570, 0x05260, 0x0f263, 0x0d950, 0x05b57, 0x056a0, // 1960-1969
-        0x096d0, 0x04dd5, 0x04ad0, 0x0a4d0, 0x0d4d4, 0x0d250, 0x0d558, 0x0b540, 0x0b6a0, 0x195a6, // 1970-1979
-        0x095b0, 0x049b0, 0x0a974, 0x0a4b0, 0x0b27a, 0x06a50, 0x06d40, 0x0af46, 0x0ab60, 0x09570, // 1980-1989
-        0x04af5, 0x04970, 0x064b0, 0x074a3, 0x0ea50, 0x06b58, 0x055c0, 0x0ab60, 0x096d5, 0x092e0, // 1990-1999
-        0x0c960, 0x0d954, 0x0d4a0, 0x0da50, 0x07552, 0x056a0, 0x0abb7, 0x025d0, 0x092d0, 0x0cab5, // 2000-2009
-        0x0a950, 0x0b4a0, 0x0baa4, 0x0ad50, 0x055d9, 0x04ba0, 0x0a5b0, 0x15176, 0x052b0, 0x0a930, // 2010-2019
-        0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4e0, 0x0d260, 0x0ea65, 0x0d530, // 2020-2029
-        0x05aa0, 0x076a3, 0x096d0, 0x04afb, 0x04ad0, 0x0a4d0, 0x1d0b6, 0x0d250, 0x0d520, 0x0dd45, // 2030-2039
-        0x0b5a0, 0x056d0, 0x055b2, 0x049b0, 0x0a577, 0x0a4b0, 0x0aa50, 0x1b255, 0x06d20, 0x0ada0, // 2040-2049
-        0x14b63, 0x09370, 0x14a38, 0x04970, 0x064b0, 0x168a6, 0x0ea50, 0x1a978, 0x16aa0, 0x0a6c0, // 2050-2059 (修正2057: 0x1a978)
-        0x0aa60, 0x16d63, 0x0d260, 0x0d950, 0x0d554, 0x0d4a0, 0x0da50, 0x07552, 0x056a0, 0x0abb7, // 2060-2069
-        0x025d0, 0x092d0, 0x0cab5, 0x0a950, 0x0b4a0, 0x0baa4, 0x0ad50, 0x055d9, 0x04ba0, 0x0a5b0, // 2070-2079
-        0x15176, 0x052b0, 0x0a930, 0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4e0, // 2080-2089
-        0x0d260, 0x0ea65, 0x0d530, 0x05aa0, 0x076a3, 0x096d0, 0x04afb, 0x1a4bb, 0x0a4d0, 0x0d0b0, // 2090-2099 (修正2099: 0x0d0b0)
-        0x0d250 // 2100
-      ],
-
-      // 天干地支
-      gan: ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'],
-      zhi: ['子', '丑', '寅', '卯', '辰', '巳', '午', '未', '申', '酉', '戌', '亥'],
-
-      // 农历月份
-      months: ['正', '二', '三', '四', '五', '六', '七', '八', '九', '十', '冬', '腊'],
-
-      // 农历日期
-      days: ['初一', '初二', '初三', '初四', '初五', '初六', '初七', '初八', '初九', '初十',
-             '十一', '十二', '十三', '十四', '十五', '十六', '十七', '十八', '十九', '二十',
-             '廿一', '廿二', '廿三', '廿四', '廿五', '廿六', '廿七', '廿八', '廿九', '三十'],
-
-      // 获取农历年天数
-      lunarYearDays: function(year) {
-        let sum = 348;
-        for (let i = 0x8000; i > 0x8; i >>= 1) {
-          sum += (this.lunarInfo[year - 1900] & i) ? 1 : 0;
-        }
-        return sum + this.leapDays(year);
-      },
-
-      // 获取闰月天数
-      leapDays: function(year) {
-        if (this.leapMonth(year)) {
-          return (this.lunarInfo[year - 1900] & 0x10000) ? 30 : 29;
-        }
-        return 0;
-      },
-
-      // 获取闰月月份
-      leapMonth: function(year) {
-        return this.lunarInfo[year - 1900] & 0xf;
-      },
-
-      // 获取农历月天数
-      monthDays: function(year, month) {
-        return (this.lunarInfo[year - 1900] & (0x10000 >> month)) ? 30 : 29;
-      },
-
-      // 公历转农历
-      solar2lunar: function(year, month, day) {
-        if (year < 1900 || year > 2100) return null;
-
-        const baseDate = Date.UTC(1900, 0, 31);
-        const objDate = Date.UTC(year, month - 1, day);
-        //let offset = Math.floor((objDate - baseDate) / 86400000);
-        let offset = Math.round((objDate - baseDate) / 86400000);
-
-
-        let temp = 0;
-        let lunarYear = 1900;
-
-        for (lunarYear = 1900; lunarYear < 2101 && offset > 0; lunarYear++) {
-          temp = this.lunarYearDays(lunarYear);
-          offset -= temp;
-        }
-
-        if (offset < 0) {
-          offset += temp;
-          lunarYear--;
-        }
-
-        let lunarMonth = 1;
-        let leap = this.leapMonth(lunarYear);
-        let isLeap = false;
-
-        for (lunarMonth = 1; lunarMonth < 13 && offset > 0; lunarMonth++) {
-          if (leap > 0 && lunarMonth === (leap + 1) && !isLeap) {
-            --lunarMonth;
-            isLeap = true;
-            temp = this.leapDays(lunarYear);
-          } else {
-            temp = this.monthDays(lunarYear, lunarMonth);
-          }
-
-          if (isLeap && lunarMonth === (leap + 1)) isLeap = false;
-          offset -= temp;
-        }
-
-        if (offset === 0 && leap > 0 && lunarMonth === leap + 1) {
-          if (isLeap) {
-            isLeap = false;
-          } else {
-            isLeap = true;
-            --lunarMonth;
-          }
-        }
-
-        if (offset < 0) {
-          offset += temp;
-          --lunarMonth;
-        }
-
-        const lunarDay = offset + 1;
-
-        // 生成农历字符串
-        const ganIndex = (lunarYear - 4) % 10;
-        const zhiIndex = (lunarYear - 4) % 12;
-        const yearStr = this.gan[ganIndex] + this.zhi[zhiIndex] + '年';
-        const monthStr = (isLeap ? '闰' : '') + this.months[lunarMonth - 1] + '月';
-        const dayStr = this.days[lunarDay - 1];
-
-        return {
-          year: lunarYear,
-          month: lunarMonth,
-          day: lunarDay,
-          isLeap: isLeap,
-          yearStr: yearStr,
-          monthStr: monthStr,
-          dayStr: dayStr,
-          fullStr: yearStr + monthStr + dayStr
-        };
-      }
-    };
-	
-
-// 新增修改，农历转公历（简化，适用1900-2100年）
-function lunar2solar(lunar) {
-  for (let y = lunar.year - 1; y <= lunar.year + 1; y++) {
-    for (let m = 1; m <= 12; m++) {
-      for (let d = 1; d <= 31; d++) {
-        const date = new Date(y, m - 1, d);
-        if (date.getFullYear() !== y || date.getMonth() + 1 !== m || date.getDate() !== d) continue;
-        const l = lunarCalendar.solar2lunar(y, m, d);
-        if (
-          l &&
-          l.year === lunar.year &&
-          l.month === lunar.month &&
-          l.day === lunar.day &&
-          l.isLeap === lunar.isLeap
-        ) {
-          return { year: y, month: m, day: d };
-        }
-      }
+    const { lunarCalendar, lunarBiz } = (${createLunarModule.toString()})();
+    const lunar2solar = (lunar) => lunarBiz.lunar2solar(lunar);
+    const addLunarPeriod = (lunar, v, u) => lunarBiz.addLunarPeriod(lunar, v, u);
+    function escapeHtml(text) {
+      return String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
-  }
-  return null;
-}
-
-// 新增修改，农历加周期，前期版本
-function addLunarPeriod(lunar, periodValue, periodUnit) {
-  let { year, month, day, isLeap } = lunar;
-  if (periodUnit === 'year') {
-    year += periodValue;
-    const leap = lunarCalendar.leapMonth(year);
-    if (isLeap && leap === month) {
-      isLeap = true;
-    } else {
-      isLeap = false;
-    }
-  } else if (periodUnit === 'month') {
-    let totalMonths = (year - 1900) * 12 + (month - 1) + periodValue;
-    year = Math.floor(totalMonths / 12) + 1900;
-    month = (totalMonths % 12) + 1;
-    const leap = lunarCalendar.leapMonth(year);
-    if (isLeap && leap === month) {
-      isLeap = true;
-    } else {
-      isLeap = false;
-    }
-  } else if (periodUnit === 'day') {
-    const solar = lunar2solar(lunar);
-    const date = new Date(solar.year, solar.month - 1, solar.day + periodValue);
-    return lunarCalendar.solar2lunar(date.getFullYear(), date.getMonth() + 1, date.getDate());
-  }
-  let maxDay = isLeap
-    ? lunarCalendar.leapDays(year)
-    : lunarCalendar.monthDays(year, month);
-  let targetDay = Math.min(day, maxDay);
-  while (targetDay > 0) {
-    let solar = lunar2solar({ year, month, day: targetDay, isLeap });
-    if (solar) {
-      return { year, month, day: targetDay, isLeap };
-    }
-    targetDay--;
-  }
-  return { year, month, day, isLeap };
-}
-
-// 前端版本的 lunarBiz 对象
-const lunarBiz = {
-  // 农历加周期，返回新的农历日期对象
-  addLunarPeriod(lunar, periodValue, periodUnit) {
-    return addLunarPeriod(lunar, periodValue, periodUnit);
-  },
-  // 农历转公历（遍历法，适用1900-2100年）
-  lunar2solar(lunar) {
-    return lunar2solar(lunar);
-  },
-  // 距离农历日期还有多少天
-  daysToLunar(lunar) {
-    const solar = lunarBiz.lunar2solar(lunar);
-    const date = new Date(solar.year, solar.month - 1, solar.day);
-    const now = new Date();
-    return Math.ceil((date - now) / (1000 * 60 * 60 * 24));
-  }
-};
 
 
 
@@ -1243,7 +1028,7 @@ const lunarBiz = {
                    type === 'error' ? 'exclamation-circle' :
                    type === 'warning' ? 'exclamation-triangle' : 'info-circle';
       
-      toast.innerHTML = '<div class="flex items-center"><i class="fas fa-' + icon + ' mr-2"></i><span>' + message + '</span></div>';
+      toast.innerHTML = '<div class="flex items-center"><i class="fas fa-' + icon + ' mr-2"></i><span>' + escapeHtml(message) + '</span></div>';
       
       container.appendChild(toast);
       setTimeout(() => toast.classList.add('show'), 100);
@@ -1315,13 +1100,13 @@ const lunarBiz = {
     // 创建带悬浮提示的文本元素
     function createHoverText(text, maxLength = 30, className = 'text-sm text-gray-900') {
       if (!text || text.length <= maxLength) {
-        return '<div class="' + className + '">' + text + '</div>';
+        return '<div class="' + className + '">' + escapeHtml(text) + '</div>';
       }
 
       const truncated = text.substring(0, maxLength) + '...';
       return '<div class="hover-container">' +
-        '<div class="hover-text ' + className + '" data-full-text="' + text.replace(/"/g, '&quot;') + '">' +
-          truncated +
+        '<div class="hover-text ' + className + '" data-full-text="' + escapeHtml(text) + '">' +
+          escapeHtml(truncated) +
         '</div>' +
         '<div class="hover-tooltip"></div>' +
       '</div>';
@@ -1619,13 +1404,13 @@ const lunarBiz = {
           if (notes.length > 50) {
             const truncatedNotes = notes.substring(0, 50) + '...';
             notesHtml = '<div class="notes-container">' +
-              '<div class="notes-text text-xs text-gray-500" data-full-notes="' + notes.replace(/"/g, '&quot;') + '">' +
-                truncatedNotes +
+              '<div class="notes-text text-xs text-gray-500" data-full-notes="' + escapeHtml(notes) + '">' +
+                escapeHtml(truncatedNotes) +
               '</div>' +
               '<div class="notes-tooltip"></div>' +
             '</div>';
           } else {
-            notesHtml = '<div class="text-xs text-gray-500">' + notes + '</div>';
+            notesHtml = '<div class="text-xs text-gray-500">' + escapeHtml(notes) + '</div>';
           }
         }
 
@@ -1636,7 +1421,7 @@ const lunarBiz = {
         const categoryTokens = normalizeCategoryTokens(subscription.category);
         const categoryHtml = categoryTokens.length
           ? '<div class="flex flex-wrap gap-2 mt-2">' + categoryTokens.map(cat =>
-              '<span class="px-2 py-0.5 bg-indigo-50 text-indigo-600 text-xs rounded-full"><i class="fas fa-tag mr-1"></i>' + cat + '</span>'
+              '<span class="px-2 py-0.5 bg-indigo-50 text-indigo-600 text-xs rounded-full"><i class="fas fa-tag mr-1"></i>' + escapeHtml(cat) + '</span>'
             ).join('') + '</div>'
           : '';
 
@@ -1897,7 +1682,7 @@ const lunarBiz = {
             '    <div class="relative top-20 mx-auto p-5 border w-full max-w-md shadow-lg rounded-md bg-white" onclick="event.stopPropagation()">' +
             '        <div class="flex justify-between items-center pb-3 border-b">' +
             '            <h3 class="text-xl font-semibold text-gray-900">' +
-            '                <i class="fas fa-sync-alt mr-2"></i>手动续订 - ' + subscription.name +
+            '                <i class="fas fa-sync-alt mr-2"></i>手动续订 - ' + escapeHtml(subscription.name) +
             '            </h3>' +
             '            <button onclick="closeRenewFormModal()" class="text-gray-400 hover:text-gray-500">' +
             '                <i class="fas fa-times text-2xl"></i>' +
@@ -2160,7 +1945,7 @@ const lunarBiz = {
                     periodHtml = '<div class="mt-1 ml-6 text-xs text-gray-500"><i class="fas fa-clock mr-1"></i>计费周期: ' + startStr + ' - ' + endStr + '</div>';
                 }
 
-                const noteHtml = payment.note ? '<div class="mt-1 ml-6 text-sm text-gray-600">' + payment.note + '</div>' : '';
+                const noteHtml = payment.note ? '<div class="mt-1 ml-6 text-sm text-gray-600">' + escapeHtml(payment.note) + '</div>' : '';
                 const paymentDataJson = JSON.stringify(payment).replace(/"/g, '&quot;');
                 return \`
                     <div class="border-b border-gray-200 py-3 hover:bg-gray-50">
@@ -2179,13 +1964,13 @@ const lunarBiz = {
                                     <div class="text-lg font-bold text-gray-900">¥\${payment.amount.toFixed(2)}</div>
                                 </div>
                                 <div class="flex gap-1">
-                                    <button onclick="editPaymentRecord('\${subscription.id}', '\${payment.id}')"
-                                            class="text-blue-600 hover:text-blue-800 px-2 py-1"
+                                    <button type="button" data-sub-id="\${escapeHtml(subscription.id)}" data-pay-id="\${escapeHtml(payment.id)}"
+                                            class="edit-payment-btn text-blue-600 hover:text-blue-800 px-2 py-1"
                                             title="编辑">
                                         <i class="fas fa-edit"></i>
                                     </button>
-                                    <button onclick="deletePaymentRecord('\${subscription.id}', '\${payment.id}')"
-                                            class="text-red-600 hover:text-red-800 px-2 py-1"
+                                    <button type="button" data-sub-id="\${escapeHtml(subscription.id)}" data-pay-id="\${escapeHtml(payment.id)}"
+                                            class="delete-payment-btn text-red-600 hover:text-red-800 px-2 py-1"
                                             title="删除">
                                         <i class="fas fa-trash-alt"></i>
                                     </button>
@@ -2202,7 +1987,7 @@ const lunarBiz = {
                 <div class="relative top-20 mx-auto p-5 border w-full max-w-2xl shadow-lg rounded-md bg-white" onclick="event.stopPropagation()">
                     <div class="flex justify-between items-center pb-3 border-b">
                         <h3 class="text-xl font-semibold text-gray-900">
-                            <i class="fas fa-history mr-2"></i>\${subscription.name} - 支付历史
+                            <i class="fas fa-history mr-2"></i>\${escapeHtml(subscription.name)} - 支付历史
                         </h3>
                         <button onclick="closePaymentHistoryModal()" class="text-gray-400 hover:text-gray-500">
                             <i class="fas fa-times text-2xl"></i>
@@ -2236,6 +2021,11 @@ const lunarBiz = {
         \`;
 
         document.body.insertAdjacentHTML('beforeend', modalHtml);
+        const modalEl = document.getElementById('paymentHistoryModal');
+        if (modalEl) {
+            modalEl.querySelectorAll('.edit-payment-btn').forEach(btn => btn.addEventListener('click', () => editPaymentRecord(btn.dataset.subId, btn.dataset.payId)));
+            modalEl.querySelectorAll('.delete-payment-btn').forEach(btn => btn.addEventListener('click', () => deletePaymentRecord(btn.dataset.subId, btn.dataset.payId)));
+        }
     }
 
     window.closePaymentHistoryModal = function(event) {
@@ -2316,7 +2106,7 @@ const lunarBiz = {
                     <form id="editPaymentForm" class="mt-4 space-y-4">
                         <div>
                             <label class="block text-sm font-medium text-gray-700 mb-1">订阅名称</label>
-                            <input type="text" value="\${subscription.name}" disabled
+                            <input type="text" value="\${escapeHtml(subscription.name)}" disabled
                                    class="w-full px-3 py-2 border border-gray-300 rounded-md bg-gray-100">
                         </div>
 
@@ -2334,7 +2124,7 @@ const lunarBiz = {
 
                         <div>
                             <label class="block text-sm font-medium text-gray-700 mb-1">备注</label>
-                            <input type="text" id="editPaymentNote" value="\${payment.note || ''}"
+                            <input type="text" id="editPaymentNote" value="\${escapeHtml(payment.note || '')}"
                                    class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-indigo-500 focus:border-indigo-500">
                         </div>
 
@@ -4132,7 +3922,11 @@ ${DARK_MODE_SNIPPET}</head>
                    type === 'error' ? 'exclamation-circle' :
                    type === 'warning' ? 'exclamation-triangle' : 'info-circle';
       
-      toast.innerHTML = '<div class="flex items-center"><i class="fas fa-' + icon + ' mr-2"></i><span>' + message + '</span></div>';
+      const wrap = document.createElement('div');
+      wrap.className = 'flex items-center';
+      wrap.innerHTML = '<i class="fas fa-' + icon + ' mr-2"></i><span></span>';
+      wrap.querySelector('span').textContent = message;
+      toast.appendChild(wrap);
       
       container.appendChild(toast);
       setTimeout(() => toast.classList.add('show'), 100);
@@ -5103,8 +4897,6 @@ ${DARK_MODE_SNIPPET}</head>
 `;
 
 // 管理页面
-// 与前端一致的分类切割正则，用于提取标签信息
-const CATEGORY_SEPARATOR_REGEX = /[\/,，\s]+/;
 
 
 function dashboardPage() {
@@ -5309,6 +5101,9 @@ ${DARK_MODE_SNIPPET}</head>
     function getSymbol(currency) {
       return currencySymbols[currency] || '¥';
     }
+    function escapeHtml(text) {
+      return String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
 
     // 卡片 ID 与显示名称（与后端 DASHBOARD_CARD_IDS 保持一致）
     const CARD_LABELS = {
@@ -5421,7 +5216,7 @@ ${DARK_MODE_SNIPPET}</head>
         countdown.innerHTML = data.nextExpiry ? \`
           <div class="stat-card-header">到期倒计时</div>
           <div class="stat-card-value">\${data.nextExpiry.daysRemaining === 0 ? '今天' : data.nextExpiry.daysRemaining + ' 天'}</div>
-          <div class="stat-card-subtitle">\${data.nextExpiry.name} · \${new Date(data.nextExpiry.expiryDate).toLocaleDateString('zh-CN')}</div>
+          <div class="stat-card-subtitle">\${escapeHtml(data.nextExpiry.name)} · \${new Date(data.nextExpiry.expiryDate).toLocaleDateString('zh-CN')}</div>
         \` : \`
           <div class="stat-card-header">到期倒计时</div>
           <div class="stat-card-value" style="font-size:1.25rem">—</div>
@@ -5467,7 +5262,7 @@ ${DARK_MODE_SNIPPET}</head>
         items.map(item => \`
           <div class="list-item">
             <div class="list-item-content">
-              <div class="list-item-name">\${item.currency}</div>
+              <div class="list-item-name">\${escapeHtml(item.currency)}</div>
             </div>
             <div class="list-item-amount">\${getSymbol(item.currency)}\${item.amount.toFixed(2)}<span style="font-size:0.75rem;font-weight:400;color:#9ca3af"> /月</span></div>
           </div>
@@ -5490,10 +5285,10 @@ ${DARK_MODE_SNIPPET}</head>
         data.recentPayments.map(s=>\`
           <div class="list-item">
             <div class="list-item-content">
-              <div class="list-item-name">\${s.name}</div>
+              <div class="list-item-name">\${escapeHtml(s.name)}</div>
               <div class="list-item-meta">
                 <span><i class="fas fa-calendar"></i> \${new Date(s.paymentDate).toLocaleDateString('zh-CN')}</span>
-                \${s.customType?\`<span class="list-item-badge">\${s.customType}</span>\`:''}
+                \${s.customType?\`<span class="list-item-badge">\${escapeHtml(s.customType)}</span>\`:''}
               </div>
             </div>
             <div class="list-item-amount">\${getSymbol(s.currency)}\${(s.amount||0).toFixed(2)}</div>
@@ -5505,11 +5300,11 @@ ${DARK_MODE_SNIPPET}</head>
         data.upcomingRenewals.map(s=>\`
           <div class="list-item">
             <div class="list-item-content">
-              <div class="list-item-name">\${s.name}</div>
+              <div class="list-item-name">\${escapeHtml(s.name)}</div>
               <div class="list-item-meta">
                 <span><i class="fas fa-clock"></i> \${new Date(s.renewalDate).toLocaleDateString('zh-CN')}</span>
                 <span style="color:#f59e0b;font-weight:600">\${s.daysUntilRenewal} 天后</span>
-                \${s.customType?\`<span class="list-item-badge">\${s.customType}</span>\`:''}
+                \${s.customType?\`<span class="list-item-badge">\${escapeHtml(s.customType)}</span>\`:''}
               </div>
             </div>
             <div class="list-item-amount">\${getSymbol(s.currency)}\${(s.amount||0).toFixed(2)}</div>
@@ -5522,7 +5317,7 @@ ${DARK_MODE_SNIPPET}</head>
         data.expenseByType.map((item,i)=>\`
           <div class="ranking-item">
             <div class="ranking-item-header">
-              <div class="ranking-item-name"><a href="/admin?search=\${encodeURIComponent(item.type)}" style="color:inherit">\${item.type}</a></div>
+              <div class="ranking-item-name"><a href="/admin?search=\${encodeURIComponent(item.type)}" style="color:inherit">\${escapeHtml(item.type)}</a></div>
               <div class="ranking-item-value">
                 <span class="ranking-item-amount">¥\${item.amount.toFixed(2)}</span>
                 <span class="ranking-item-percentage">\${item.percentage}%</span>
@@ -5539,7 +5334,7 @@ ${DARK_MODE_SNIPPET}</head>
         data.expenseByCategory.map((item,i)=>\`
           <div class="ranking-item">
             <div class="ranking-item-header">
-              <div class="ranking-item-name"><a href="/admin?search=\${encodeURIComponent(item.category)}" style="color:inherit">\${item.category}</a></div>
+              <div class="ranking-item-name"><a href="/admin?search=\${encodeURIComponent(item.category)}" style="color:inherit">\${escapeHtml(item.category)}</a></div>
               <div class="ranking-item-value">
                 <span class="ranking-item-amount">¥\${item.amount.toFixed(2)}</span>
                 <span class="ranking-item-percentage">\${item.percentage}%</span>
@@ -5553,7 +5348,7 @@ ${DARK_MODE_SNIPPET}</head>
       } catch(e){
         console.error('加载仪表盘数据失败:',e);
         const monthly = document.getElementById('card-statMonthly');
-        if (monthly) monthly.innerHTML='<div class="empty-state"><div class="empty-state-icon">❌</div><div class="empty-state-text">加载失败:'+e.message+'</div></div>';
+        if (monthly) monthly.innerHTML='<div class="empty-state"><div class="empty-state-icon">❌</div><div class="empty-state-text">加载失败:'+escapeHtml(e.message)+'</div></div>';
       }
     }
 

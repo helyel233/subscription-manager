@@ -87,7 +87,7 @@ function buildVEvent(subscription, occurrence, timezone) {
     `SUMMARY:${icsEscape(subscription.name + ' 到期')}`
   ];
 
-  const rrule = buildRRule(subscription);
+  const rrule = subscription.useLunar ? '' : buildRRule(subscription);
   if (rrule) {
     lines.push(rrule);
   }

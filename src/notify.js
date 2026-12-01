@@ -2,7 +2,17 @@ import { formatTimeInTimezone, formatTimezoneDisplay, getCurrentTimeInTimezone, 
 import { lunarCalendar, lunarBiz } from './lunar.js';
 import { extractTagsFromSubscriptions } from './pages.js';
 import { resolveReminderSetting, shouldTriggerReminder } from './reminder.js';
-import { getAllSubscriptions, saveSubscription } from './store.js';
+import { getAllSubscriptions, saveSubscription, generateId, isValidPeriod } from './store.js';
+import { getConfig } from './auth.js';
+
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 async function sendWebhookNotification(title, content, config, metadata = {}) {
   try {
@@ -241,7 +251,7 @@ function formatNotificationContent(subscriptions, config) {
     // 获取日历类型和自动续期状态
     const calendarType = sub.useLunar ? '农历' : '公历';
     const autoRenewText = sub.autoRenew ? '是' : '否';
-    const amountText = sub.amount ? `\n金额: ¥${sub.amount.toFixed(2)}/周期` : '';
+    const amountText = sub.amount ? `\n金额: ${Number(sub.amount).toFixed(2)} ${sub.currency || 'CNY'}/周期` : '';
 
     // 构建格式化的通知内容
     const subscriptionContent = `${statusEmoji} **${sub.name}**
@@ -446,6 +456,8 @@ async function sendEmailNotification(title, content, config) {
 
     console.log('[邮件通知] 开始发送邮件到: ' + config.EMAIL_TO);
 
+    const safeTitle = escapeHtml(title);
+    const safeContent = escapeHtml(content).replace(/\n/g, '<br>');
     // 生成HTML邮件内容
     const htmlContent = `
 <!DOCTYPE html>
@@ -453,7 +465,7 @@ async function sendEmailNotification(title, content, config) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title}</title>
+    <title>${safeTitle}</title>
     <style>
         body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 0; padding: 0; background-color: #f5f5f5; }
         .container { max-width: 600px; margin: 0 auto; background-color: #ffffff; }
@@ -470,11 +482,11 @@ async function sendEmailNotification(title, content, config) {
 <body>
     <div class="container">
         <div class="header">
-            <h1>📅 ${title}</h1>
+            <h1>📅 ${safeTitle}</h1>
         </div>
         <div class="content">
             <div class="highlight">
-                ${content.replace(/\n/g, '<br>')}
+                ${safeContent}
             </div>
             <p>此邮件由订阅管理系统自动发送，请及时处理相关订阅事务。</p>
         </div>
@@ -587,7 +599,7 @@ async function sendFeishuNotification(title, content, config) {
     if (config.FEISHU_SECRET) {
       const timestamp = Math.floor(Date.now() / 1000);
       payload.timestamp = String(timestamp);
-      payload.sign = await hmacSha256Base64(config.FEISHU_SECRET + '\n' + timestamp, '');
+      payload.sign = await hmacSha256Base64(timestamp + '\n' + config.FEISHU_SECRET, '');
     }
 
     const response = await fetch(config.FEISHU_WEBHOOK, {
@@ -826,13 +838,6 @@ async function sendPushdeerNotification(title, content, config) {
   }
 }
 
-// 生成支付记录唯一 ID
-function generatePaymentId() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return Date.now().toString() + '_' + Math.random().toString(36).slice(2, 11);
-}
 
 // 4. 修改定时任务 checkExpiringSubscriptions，支持农历周期自动续订和农历提醒
 async function checkExpiringSubscriptions(env) {
@@ -888,22 +893,25 @@ for (const subscription of subscriptions) {
     diffMs = expiryDate.getTime() - currentTime.getTime();
     diffHours = diffMs / MS_PER_HOUR;
 
-    if (daysDiff < 0 && subscription.periodValue && subscription.periodUnit && subscription.autoRenew !== false) {
+    if (daysDiff < 0 && isValidPeriod(subscription.periodValue, subscription.periodUnit) && subscription.autoRenew !== false) {
       let nextLunar = lunar;
+      let newExpiryDate;
       do {
-        nextLunar = lunarBiz.addLunarPeriod(nextLunar, subscription.periodValue, subscription.periodUnit);
+        nextLunar = lunarBiz.addLunarPeriod(nextLunar, Number(subscription.periodValue), subscription.periodUnit);
         const solar = lunarBiz.lunar2solar(nextLunar);
-        var newExpiryDate = new Date(solar.year, solar.month - 1, solar.day);
+        if (!solar) break;
+        newExpiryDate = new Date(solar.year, solar.month - 1, solar.day);
         const newLunarMidnight = getTimezoneMidnightTimestamp(newExpiryDate, timezone);
         daysDiff = Math.round((newLunarMidnight - currentMidnight) / MS_PER_DAY);
         console.log('[定时任务] 订阅 "' + subscription.name + '" 更新到期日期: ' + newExpiryDate.toISOString() + ', 农历转换后午夜时间: ' + new Date(newLunarMidnight).toISOString() + ', 剩余天数: ' + daysDiff);
       } while (daysDiff < 0);
+      if (!newExpiryDate) continue;
 
       diffMs = newExpiryDate.getTime() - currentTime.getTime();
       diffHours = diffMs / MS_PER_HOUR;
 
       const paymentRecord = {
-        id: generatePaymentId(),
+        id: generateId(),
         date: currentTime.toISOString(),
         amount: subscription.amount || 0,
         type: 'auto',
@@ -946,26 +954,18 @@ for (const subscription of subscriptions) {
     diffMs = expiryDate.getTime() - currentTime.getTime();
     diffHours = diffMs / MS_PER_HOUR;
 
-    if (daysDiff < 0 && subscription.periodValue && subscription.periodUnit && subscription.autoRenew !== false) {
+    if (daysDiff < 0 && isValidPeriod(subscription.periodValue, subscription.periodUnit) && subscription.autoRenew !== false) {
+      const periodValue = Number(subscription.periodValue);
       const newExpiryDate = new Date(expiryDate);
-
-      if (subscription.periodUnit === 'day') {
-        newExpiryDate.setDate(expiryDate.getDate() + subscription.periodValue);
-      } else if (subscription.periodUnit === 'month') {
-        newExpiryDate.setMonth(expiryDate.getMonth() + subscription.periodValue);
-      } else if (subscription.periodUnit === 'year') {
-        newExpiryDate.setFullYear(expiryDate.getFullYear() + subscription.periodValue);
-      }
 
       let newExpiryMidnight = getTimezoneMidnightTimestamp(newExpiryDate, timezone);
       while (newExpiryMidnight < currentMidnight) {
-        console.log('[定时任务] 新计算的到期日期 ' + newExpiryDate.toISOString() + ' (时区转换后午夜: ' + new Date(newExpiryMidnight).toISOString() + ') 仍然过期，继续计算下一个周期');
         if (subscription.periodUnit === 'day') {
-          newExpiryDate.setDate(newExpiryDate.getDate() + subscription.periodValue);
+          newExpiryDate.setDate(newExpiryDate.getDate() + periodValue);
         } else if (subscription.periodUnit === 'month') {
-          newExpiryDate.setMonth(newExpiryDate.getMonth() + subscription.periodValue);
+          newExpiryDate.setMonth(newExpiryDate.getMonth() + periodValue);
         } else if (subscription.periodUnit === 'year') {
-          newExpiryDate.setFullYear(newExpiryDate.getFullYear() + subscription.periodValue);
+          newExpiryDate.setFullYear(newExpiryDate.getFullYear() + periodValue);
         }
         newExpiryMidnight = getTimezoneMidnightTimestamp(newExpiryDate, timezone);
       }
@@ -976,7 +976,7 @@ for (const subscription of subscriptions) {
       diffHours = diffMs / MS_PER_HOUR;
 
       const paymentRecord = {
-        id: generatePaymentId(),
+        id: generateId(),
         date: currentTime.toISOString(),
         amount: subscription.amount || 0,
         type: 'auto',

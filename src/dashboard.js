@@ -1,6 +1,8 @@
-import { getCurrentTimeInTimezone, getTimezoneDateParts, MS_PER_DAY } from './timezone.js';
+import { getCurrentTimeInTimezone, getTimezoneDateParts, getTimezoneMidnightTimestamp, MS_PER_DAY } from './timezone.js';
 
 // ==================== 仪表盘统计函数 ====================
+
+const CATEGORY_SEPARATOR_REGEX = /[\/,，\s]+/;
 
 // 汇率配置 (以 CNY 为基准)
 // 您可以根据需要修改此处的汇率
@@ -333,13 +335,15 @@ function getMonthlyBreakdown(subscriptions, timezone, rates = DEFAULT_EXCHANGE_R
 // 最近一次到期的活跃订阅（含今天）
 function getNextExpiry(subscriptions, timezone) {
   const now = getCurrentTimeInTimezone(timezone);
-  const todayStart = new Date(now);
-  todayStart.setHours(0, 0, 0, 0);
+  const todayStart = getTimezoneMidnightTimestamp(now, timezone);
 
   const next = subscriptions
     .filter(sub => sub.isActive && sub.expiryDate)
-    .map(sub => ({ name: sub.name, expiryDate: sub.expiryDate, date: new Date(sub.expiryDate) }))
-    .filter(item => item.date >= todayStart)
+    .map(sub => {
+      const date = new Date(sub.expiryDate);
+      return { name: sub.name, expiryDate: sub.expiryDate, date, midnight: getTimezoneMidnightTimestamp(date, timezone) };
+    })
+    .filter(item => item.midnight >= todayStart)
     .sort((a, b) => a.date - b.date)[0];
 
   if (!next) {
@@ -348,11 +352,12 @@ function getNextExpiry(subscriptions, timezone) {
   return {
     name: next.name,
     expiryDate: next.expiryDate,
-    daysRemaining: Math.round((next.date - todayStart) / MS_PER_DAY)
+    daysRemaining: Math.round((next.midnight - todayStart) / MS_PER_DAY)
   };
 }
 
 export {
+  CATEGORY_SEPARATOR_REGEX,
   DEFAULT_EXCHANGE_RATES,
   convertToCNY,
   calculateMonthlyExpense,

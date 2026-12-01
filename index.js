@@ -12,7 +12,15 @@ async function handleCalendarRequest(request, env) {
   const url = new URL(request.url);
   const tokenFromHeader = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
   const providedToken = url.searchParams.get('token') || tokenFromHeader;
-  const config = await getConfig(env);
+  let config;
+  try {
+    config = await getConfig(env);
+  } catch (error) {
+    return new Response('服务暂不可用，请稍后重试', {
+      status: 503,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+    });
+  }
   const expectedToken = config.THIRD_PARTY_API_TOKEN || '';
 
   if (!expectedToken) {

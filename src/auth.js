@@ -2,13 +2,8 @@
 import { DEFAULT_EXCHANGE_RATES } from './dashboard.js';
 
 function generateRandomSecret() {
-  // 生成一个64字符的随机密钥
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*';
-  let result = '';
-  for (let i = 0; i < 64; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return result;
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 
 // ==================== 密码哈希（PBKDF2） ====================
@@ -161,69 +156,33 @@ async function getConfig(env) {
     return finalConfig;
   } catch (error) {
     console.error('[配置] 获取配置失败:', error);
-    const defaultJwtSecret = generateRandomSecret();
-
-    return {
-      ADMIN_USERNAME: 'admin',
-      ADMIN_PASSWORD: 'password',
-      JWT_SECRET: defaultJwtSecret,
-      WEBDAV_URL: '',
-      WEBDAV_DIR: 'SubsTracker',
-      DASHBOARD_CARDS: {},
-      WEBDAV_USERNAME: '',
-      WEBDAV_PASSWORD: '',
-      TG_BOT_TOKEN: '',
-      TG_CHAT_ID: '',
-      NOTIFYX_API_KEY: '',
-      WEBHOOK_URL: '',
-      WEBHOOK_METHOD: 'POST',
-      WEBHOOK_HEADERS: '',
-      WEBHOOK_TEMPLATE: '',
-      SHOW_LUNAR: true,
-      WECHATBOT_WEBHOOK: '',
-      WECHATBOT_MSG_TYPE: 'text',
-      WECHATBOT_AT_MOBILES: '',
-      WECHATBOT_AT_ALL: 'false',
-      RESEND_API_KEY: '',
-      EMAIL_FROM: '',
-      EMAIL_FROM_NAME: '',
-      EMAIL_TO: '',
-      DINGTALK_WEBHOOK: '',
-      DINGTALK_SECRET: '',
-      FEISHU_WEBHOOK: '',
-      FEISHU_SECRET: '',
-      SERVERCHAN_SENDKEY: '',
-      PUSHPLUS_TOKEN: '',
-      WXPUSHER_APP_TOKEN: '',
-      WXPUSHER_UID: '',
-      DISCORD_WEBHOOK: '',
-      SLACK_WEBHOOK: '',
-      NTFY_SERVER: 'https://ntfy.sh',
-      NTFY_TOPIC: '',
-      NTFY_TOKEN: '',
-      PUSHOVER_TOKEN: '',
-      PUSHOVER_USER: '',
-      PUSHDEER_SERVER: 'https://api2.pushdeer.com',
-      PUSHDEER_KEY: '',
-      ENABLED_NOTIFIERS: ['notifyx'],
-      NOTIFICATION_HOURS: [],
-      TIMEZONE: 'UTC', // 新增时区字段
-      THIRD_PARTY_API_TOKEN: '',
-      EXCHANGE_RATES: { ...DEFAULT_EXCHANGE_RATES }
-    };
+    throw error;
   }
 }
 
 // JWT 有效期（毫秒）：24 小时
 const JWT_EXPIRY_MS = 24 * 60 * 60 * 1000;
 
+function toBase64Utf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function fromBase64Utf8(base64) {
+  const bin = atob(base64);
+  const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
 async function generateJWT(username, secret) {
   const header = { alg: 'HS256', typ: 'JWT' };
   const now = Math.floor(Date.now() / 1000);
   const payload = { username, iat: now, exp: now + Math.floor(JWT_EXPIRY_MS / 1000) };
 
-  const headerBase64 = btoa(JSON.stringify(header));
-  const payloadBase64 = btoa(JSON.stringify(payload));
+  const headerBase64 = toBase64Utf8(JSON.stringify(header));
+  const payloadBase64 = toBase64Utf8(JSON.stringify(payload));
 
   const signatureInput = headerBase64 + '.' + payloadBase64;
   const signature = await CryptoJS.HmacSHA256(signatureInput, secret);
@@ -248,12 +207,12 @@ async function verifyJWT(token, secret) {
     const signatureInput = headerBase64 + '.' + payloadBase64;
     const expectedSignature = await CryptoJS.HmacSHA256(signatureInput, secret);
 
-    if (signature !== expectedSignature) {
+    if (!constantTimeEquals(signature, expectedSignature)) {
       console.log('[JWT] 签名验证失败');
       return null;
     }
 
-    const payload = JSON.parse(atob(payloadBase64));
+    const payload = JSON.parse(fromBase64Utf8(payloadBase64));
 
     // 校验令牌是否过期
     if (payload.exp && payload.exp * 1000 < Date.now()) {

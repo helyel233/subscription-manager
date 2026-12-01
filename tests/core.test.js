@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { lunarCalendar, lunarBiz } from '../src/lunar.js';
 import { resolveReminderSetting, shouldTriggerReminder } from '../src/reminder.js';
 import { getCurrentTimeInTimezone, getTimezoneDateParts, formatTimeInTimezone } from '../src/timezone.js';
-import { convertToCNY, DEFAULT_EXCHANGE_RATES, getMonthlyExpenseTrend, getCurrencyDistribution, getMonthlyBreakdown, getNextExpiry, getExpenseByType, getUpcomingRenewals } from '../src/dashboard.js';
+import { convertToCNY, DEFAULT_EXCHANGE_RATES, getMonthlyExpenseTrend, getCurrencyDistribution, getMonthlyBreakdown, getNextExpiry, getExpenseByType, getExpenseByCategory, getUpcomingRenewals } from '../src/dashboard.js';
 import { buildCalendarICS } from '../src/ics.js';
-import { hashPassword, verifyPassword, isPasswordHash, generateJWT, verifyJWT } from '../src/auth.js';
-import { parseWebdavPropfindXml, normalizeWebdavUrl, buildWebdavDirUrl, normalizeWebdavDirName } from '../src/api.js';
+import { hashPassword, verifyPassword, isPasswordHash, generateJWT, verifyJWT, getConfig } from '../src/auth.js';
+import { api, parseWebdavPropfindXml, normalizeWebdavUrl, buildWebdavDirUrl, normalizeWebdavDirName } from '../src/api.js';
+import { createSubscription } from '../src/store.js';
+import { checkExpiringSubscriptions, formatNotificationContent } from '../src/notify.js';
 
 // ==================== 农历转换 ====================
 
@@ -132,6 +134,7 @@ test('buildCalendarICS：农历订阅展开多个未来事件', () => {
   }], 'UTC');
   const eventCount = (ics.match(/BEGIN:VEVENT/g) || []).length;
   assert.ok(eventCount > 1, `期望展开多个事件，实际 ${eventCount} 个`);
+  assert.ok(!ics.includes('RRULE:'), '展开后的农历事件不应再附带公历 RRULE');
 });
 
 // ==================== 密码哈希与 JWT ====================
@@ -155,14 +158,19 @@ test('generateJWT/verifyJWT：有效令牌可通过验证', async () => {
   assert.ok(payload.exp > payload.iat);
 });
 
-test('verifyJWT：过期令牌被拒绝', async () => {
-  const token = await generateJWT('admin', 'test-secret');
-  // 手工构造已过期的令牌
-  const [headerBase64, , signature] = token.split('.');
+test('verifyJWT：签名有效但已过期的令牌被拒绝', async () => {
+  const headerBase64 = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const payloadBase64 = btoa(JSON.stringify({ username: 'admin', iat: 1000, exp: 2000 }));
-  const expiredToken = `${headerBase64}.${payloadBase64}.${signature}`;
-  const payload = await verifyJWT(expiredToken, 'test-secret');
-  assert.equal(payload, null);
+  const input = `${headerBase64}.${payloadBase64}`;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode('test-secret'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = Array.from(new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(input))), b => b.toString(16).padStart(2, '0')).join('');
+  assert.equal(await verifyJWT(`${input}.${sig}`, 'test-secret'), null);
+});
+
+test('generateJWT/verifyJWT：支持中文用户名', async () => {
+  const token = await generateJWT('管理员', 'test-secret');
+  const payload = await verifyJWT(token, 'test-secret');
+  assert.equal(payload.username, '管理员');
 });
 
 test('verifyJWT：签名错误被拒绝', async () => {
@@ -256,12 +264,12 @@ test('getCurrencyDistribution：活跃订阅按币种折算月均，排除停用
 
 test('getMonthlyBreakdown：拆分本月已付与待付', () => {
   const now = nowUTC();
-  // 本月内未来到期：当月 23:59（任意时刻都落在本月且 >= now）
-  const pendingDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 0);
+  const pendingDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 23, 59, 0));
+  const futureMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 2, 1)).toISOString();
   const subs = [
-    makeSub({ paymentHistory: [{ date: new Date().toISOString(), amount: 20 }] }),
+    makeSub({ expiryDate: futureMonth, paymentHistory: [{ date: now.toISOString(), amount: 20 }] }),
     makeSub({ amount: 15, expiryDate: pendingDate.toISOString() }),
-    makeSub({ amount: 99, expiryDate: new Date(now.getFullYear(), now.getMonth() + 2, 1).toISOString() })
+    makeSub({ amount: 99, expiryDate: futureMonth })
   ];
   const breakdown = getMonthlyBreakdown(subs, 'UTC');
   assert.equal(breakdown.paid, 20);
@@ -321,4 +329,94 @@ test('getExpenseByType：period=year 与 12m 均计入当月支付，忽略过�
   assert.equal(byYear[0].amount, 30);
   assert.equal(by12m.length, 1);
   assert.equal(by12m[0].amount, 30);
+});
+
+// ==================== 回归测试 ====================
+
+function makeMockKV(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    async get(k) { return map.has(k) ? map.get(k) : null; },
+    async put(k, v) { map.set(k, v); },
+    async delete(k) { map.delete(k); },
+    async list({ prefix = '' } = {}) {
+      return { keys: [...map.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })), list_complete: true };
+    }
+  };
+}
+
+test('getExpenseByCategory：多标签拆分正常统计不抛错', () => {
+  const subs = [makeSub({
+    category: '娱乐/家庭',
+    paymentHistory: [{ date: new Date().toISOString(), amount: 40 }]
+  })];
+  const res = getExpenseByCategory(subs, 'UTC');
+  assert.equal(res.length, 2);
+  assert.equal(res[0].amount, 20);
+});
+
+test('createSubscription：拒绝非法周期防止死循环', async () => {
+  const env = { SUBSCRIPTIONS_KV: makeMockKV({ config: JSON.stringify({ JWT_SECRET: 'test-secret' }) }) };
+  const badVal = await createSubscription({ name: 'X', expiryDate: '2020-01-01', periodValue: 0, periodUnit: 'month' }, env);
+  const badFrac = await createSubscription({ name: 'X', expiryDate: '2020-01-01', periodValue: 0.5, periodUnit: 'day' }, env);
+  const badUnit = await createSubscription({ name: 'X', expiryDate: '2020-01-01', periodValue: 1, periodUnit: 'week' }, env);
+  assert.equal(badVal.success, false);
+  assert.equal(badFrac.success, false);
+  assert.equal(badUnit.success, false);
+});
+
+test('getConfig：KV 故障时抛错而不是回退默认密码', async () => {
+  const brokenEnv = { SUBSCRIPTIONS_KV: { async get() { throw new Error('KV down'); } } };
+  await assert.rejects(() => getConfig(brokenEnv));
+  const res = await api.handleRequest(new Request('http://localhost/api/login', { method: 'POST' }), brokenEnv);
+  assert.equal(res.status, 503);
+});
+
+test('登录限流按客户端 IP 隔离，互不影响', async () => {
+  const env = { SUBSCRIPTIONS_KV: makeMockKV({ config: JSON.stringify({ JWT_SECRET: 'test-secret', ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'secret' }) }) };
+  const badLogin = (ip) => api.handleRequest(new Request('http://localhost/api/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+    body: JSON.stringify({ username: 'admin', password: 'wrong' })
+  }), env);
+  for (let i = 0; i < 5; i++) await badLogin('1.1.1.1');
+  assert.equal((await badLogin('1.1.1.1')).status, 429);
+  assert.equal((await badLogin('2.2.2.2')).status, 200);
+});
+
+test('第三方通知接口无需管理员 Cookie，非 POST 返回 405', async () => {
+  const apiToken = 'sample-notify-key';
+  const env = {
+    SUBSCRIPTIONS_KV: makeMockKV({
+      config: JSON.stringify({ JWT_SECRET: 'test-secret', THIRD_PARTY_API_TOKEN: apiToken, ENABLED_NOTIFIERS: [] })
+    })
+  };
+  const postRes = await api.handleRequest(new Request('http://localhost/api/notify/' + apiToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'hi', content: 'hello' })
+  }), env);
+  assert.equal(postRes.status, 200);
+  const getRes = await api.handleRequest(new Request('http://localhost/api/notify/' + apiToken, { method: 'GET' }), env);
+  assert.equal(getRes.status, 405);
+});
+
+test('getNextExpiry：按目标时区午夜计算剩余天数', () => {
+  const now = nowUTC();
+  const shParts = getTimezoneDateParts(now, 'Asia/Shanghai');
+  // 东八区今天 23:30 对应的 UTC 时间，在 Asia/Shanghai 下 daysRemaining 必为 0
+  const shTonightUtc = new Date(Date.UTC(shParts.year, shParts.month - 1, shParts.day, 15, 30, 0));
+  const next = getNextExpiry([makeSub({ name: '今晚到期', expiryDate: shTonightUtc.toISOString() })], 'Asia/Shanghai');
+  assert.equal(next.name, '今晚到期');
+  assert.equal(next.daysRemaining, 0);
+});
+
+test('checkExpiringSubscriptions：无未定义引用，可正常执行', async () => {
+  const env = { SUBSCRIPTIONS_KV: makeMockKV({ config: JSON.stringify({ JWT_SECRET: 'test-secret', ENABLED_NOTIFIERS: [] }) }) };
+  await assert.doesNotReject(() => checkExpiringSubscriptions(env));
+});
+
+test('formatNotificationContent：按实际币种输出金额', () => {
+  const text = formatNotificationContent([makeSub({ amount: 9.99, currency: 'USD', daysRemaining: 1 })], { TIMEZONE: 'UTC' });
+  assert.ok(text.includes('9.99 USD/周期'));
 });

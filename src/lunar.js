@@ -1,4 +1,5 @@
-// 农历转换工具函数
+// 农历转换工具函数（工厂函数便于前端内联复用同一份实现）
+function createLunarModule() {
 const lunarCalendar = {
   // 农历数据 (1900-2100年)
   lunarInfo: [
@@ -202,16 +203,12 @@ const lunarBiz = {
       }
     }
     return null;
-  },
-  // 距离农历日期还有多少天
-  daysToLunar(lunar) {
-    const solar = lunarBiz.lunar2solar(lunar);
-    const date = new Date(solar.year, solar.month - 1, solar.day);
-    const now = new Date();
-    return Math.ceil((date - now) / (1000 * 60 * 60 * 24));
   }
 };
 
-// 定义HTML模板
+return { lunarCalendar, lunarBiz };
+}
 
-export { lunarCalendar, lunarBiz };
+const { lunarCalendar, lunarBiz } = createLunarModule();
+
+export { lunarCalendar, lunarBiz, createLunarModule };

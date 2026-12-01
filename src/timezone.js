@@ -16,19 +16,7 @@ function getCurrentTimeInTimezone(timezone = 'UTC') {
   }
 }
 
-function getTimestampInTimezone(timezone = 'UTC') {
-  return getCurrentTimeInTimezone(timezone).getTime();
-}
 
-function convertUTCToTimezone(utcTime, timezone = 'UTC') {
-  try {
-    // 同 getCurrentTimeInTimezone，一律返回 Date 供后续统一处理
-    return new Date(utcTime);
-  } catch (error) {
-    console.error(`时区转换错误: ${error.message}`);
-    return new Date(utcTime);
-  }
-}
 
 // 获取指定时区的年/月/日/时/分/秒，便于避免重复的 Intl 解析逻辑
 function getTimezoneDateParts(date, timezone = 'UTC') {
@@ -152,61 +140,13 @@ function formatTimezoneDisplay(timezone = 'UTC') {
   }
 }
 
-// 时区处理中间件函数
-function extractTimezone(request) {
-  // 优先级：URL参数 > 请求头 > 默认值
-  const url = new URL(request.url);
-  const timezoneParam = url.searchParams.get('timezone');
-  
-  if (timezoneParam) {
-    return timezoneParam;
-  }
-  
-  // 从请求头获取时区
-  const timezoneHeader = request.headers.get('X-Timezone');
-  if (timezoneHeader) {
-    return timezoneHeader;
-  }
-  
-  // 从Accept-Language头推断时区（简化处理）
-  const acceptLanguage = request.headers.get('Accept-Language');
-  if (acceptLanguage) {
-    // 简单的时区推断逻辑
-    if (acceptLanguage.includes('zh')) {
-      return 'Asia/Shanghai';
-    } else if (acceptLanguage.includes('en-US')) {
-      return 'America/New_York';
-    } else if (acceptLanguage.includes('en-GB')) {
-      return 'Europe/London';
-    }
-  }
-  
-  // 默认返回UTC
-  return 'UTC';
-}
-
-function isValidTimezone(timezone) {
-  try {
-    // 尝试使用该时区格式化时间
-    new Date().toLocaleString('en-US', { timeZone: timezone });
-    return true;
-  } catch (error) {
-    return false;
-  }
-}
-
-
 export {
   MS_PER_HOUR,
   MS_PER_DAY,
   getCurrentTimeInTimezone,
-  getTimestampInTimezone,
-  convertUTCToTimezone,
   getTimezoneDateParts,
   getTimezoneMidnightTimestamp,
   formatTimeInTimezone,
   getTimezoneOffset,
-  formatTimezoneDisplay,
-  extractTimezone,
-  isValidTimezone
+  formatTimezoneDisplay
 };

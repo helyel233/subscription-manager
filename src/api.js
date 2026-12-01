@@ -1,5 +1,7 @@
-import { getConfig, generateJWT, verifyJWT, getCookieValue } from './auth.js';
+import { getConfig, generateJWT, verifyJWT, getCookieValue, generateRandomSecret, hashPassword, verifyPassword, isPasswordHash } from './auth.js';
 import {
+  generateId,
+  isValidPeriod,
   getAllSubscriptions,
   getSubscription,
   saveSubscription,
@@ -34,6 +36,8 @@ import {
 import { extractTagsFromSubscriptions } from './pages.js';
 import { lunarCalendar } from './lunar.js';
 import {
+  CATEGORY_SEPARATOR_REGEX,
+  DEFAULT_EXCHANGE_RATES,
   calculateMonthlyExpense,
   calculateYearlyExpense,
   getRecentPayments,
@@ -46,18 +50,21 @@ import {
   getNextExpiry
 } from './dashboard.js';
 import { formatTimeInTimezone, formatTimezoneDisplay, getCurrentTimeInTimezone, MS_PER_DAY } from './timezone.js';
-import { DEFAULT_EXCHANGE_RATES } from './dashboard.js';
-import { hashPassword, verifyPassword, isPasswordHash } from './auth.js';
 
-// ==================== 登录限流（基于 KV） ====================
-const LOGIN_RATE_KEY = 'login_rate_limit';
+// ==================== 登录限流（基于 KV，按 IP 隔离） ====================
+const LOGIN_RATE_KEY_PREFIX = 'login_rate_limit:';
 const LOGIN_MAX_ATTEMPTS = 5;      // 最大连续失败次数
 const LOGIN_WINDOW_MS = 15 * 60 * 1000; // 锁定窗口：15 分钟
 
+function getLoginRateKey(request) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  return LOGIN_RATE_KEY_PREFIX + ip;
+}
+
 // 读取当前登录失败状态
-async function getLoginRateState(env) {
+async function getLoginRateState(env, key) {
   try {
-    const data = await env.SUBSCRIPTIONS_KV.get(LOGIN_RATE_KEY);
+    const data = await env.SUBSCRIPTIONS_KV.get(key);
     return data ? JSON.parse(data) : { count: 0, windowStart: 0 };
   } catch (error) {
     return { count: 0, windowStart: 0 };
@@ -65,20 +72,20 @@ async function getLoginRateState(env) {
 }
 
 // 记录一次登录失败
-async function recordLoginFailure(env) {
+async function recordLoginFailure(env, key) {
   const now = Date.now();
-  const state = await getLoginRateState(env);
+  const state = await getLoginRateState(env, key);
   if (now - state.windowStart > LOGIN_WINDOW_MS) {
     state.count = 0;
     state.windowStart = now;
   }
   state.count += 1;
-  await env.SUBSCRIPTIONS_KV.put(LOGIN_RATE_KEY, JSON.stringify(state), { expirationTtl: 900 });
+  await env.SUBSCRIPTIONS_KV.put(key, JSON.stringify(state), { expirationTtl: 900 });
 }
 
 // 登录成功后重置失败计数
-async function resetLoginFailures(env) {
-  await env.SUBSCRIPTIONS_KV.delete(LOGIN_RATE_KEY);
+async function resetLoginFailures(env, key) {
+  await env.SUBSCRIPTIONS_KV.delete(key);
 }
 
 // 解析汇率配置（支持对象或 JSON 字符串）
@@ -102,17 +109,6 @@ function parseExchangeRates(rawRates) {
 
 // 处理API请求
 
-// 与前端一致的分类切割正则，用于服务端分类筛选
-const CATEGORY_SEPARATOR_REGEX = /[\/,，\s]+/;
-
-// 导入数据时生成新 ID，避免覆盖现有订阅
-function generateImportId() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return Date.now().toString() + '_' + Math.random().toString(36).slice(2, 11);
-}
-
 // 将导入的订阅列表写入 KV：merge 模式跳过重复 ID，replace 模式清空现有数据后导入
 async function applyImportedSubscriptions(env, importedSubscriptions, mode) {
   if (mode === 'replace') {
@@ -130,6 +126,12 @@ async function applyImportedSubscriptions(env, importedSubscriptions, mode) {
       skippedCount += 1;
       continue;
     }
+    if (subscription.periodValue !== undefined || subscription.periodUnit !== undefined) {
+      if (!isValidPeriod(subscription.periodValue, subscription.periodUnit)) {
+        skippedCount += 1;
+        continue;
+      }
+    }
 
     // 缺失 ID 或与现有数据冲突时重新生成，避免覆盖
     if (!subscription.id || existingIds.has(subscription.id)) {
@@ -137,7 +139,7 @@ async function applyImportedSubscriptions(env, importedSubscriptions, mode) {
         skippedCount += 1;
         continue;
       }
-      subscription.id = generateImportId();
+      subscription.id = generateId();
     }
 
     await saveSubscription(subscription, env);
@@ -224,11 +226,98 @@ const api = {
     const path = url.pathname.slice(4);
     const method = request.method;
 
-    const config = await getConfig(env);
+    let config;
+    try {
+      config = await getConfig(env);
+    } catch (error) {
+      return new Response(
+        JSON.stringify({ success: false, message: '服务暂不可用，请稍后重试' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // 第三方通知 API 使用独立访问令牌鉴权，需在管理员 Cookie 校验前处理
+    if (path.startsWith('/notify/')) {
+      const pathSegments = path.split('/');
+      const tokenFromPath = pathSegments[2] || '';
+      const tokenFromHeader = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
+      const tokenFromQuery = url.searchParams.get('token') || '';
+      const providedToken = tokenFromPath || tokenFromHeader || tokenFromQuery;
+      const expectedToken = config.THIRD_PARTY_API_TOKEN || '';
+
+      if (!expectedToken) {
+        return new Response(
+          JSON.stringify({ message: '第三方 API 已禁用，请在后台配置访问令牌后使用' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (!providedToken || providedToken !== expectedToken) {
+        return new Response(
+          JSON.stringify({ message: '访问未授权，令牌无效或缺失' }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (method === 'POST') {
+        try {
+          const body = await request.json();
+          const title = body.title || '第三方通知';
+          const content = body.content || '';
+
+          if (!content) {
+            return new Response(
+              JSON.stringify({ message: '缺少必填参数 content' }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          const bodyTagsRaw = Array.isArray(body.tags)
+            ? body.tags
+            : (typeof body.tags === 'string' ? body.tags.split(/[,，\s]+/) : []);
+          const bodyTags = Array.isArray(bodyTagsRaw)
+            ? bodyTagsRaw.filter(tag => typeof tag === 'string' && tag.trim().length > 0).map(tag => tag.trim())
+            : [];
+
+          await sendNotificationToAllChannels(title, content, config, '[第三方API]', {
+            metadata: { tags: bodyTags }
+          });
+
+          return new Response(
+            JSON.stringify({
+              message: '发送成功',
+              response: {
+                errcode: 0,
+                errmsg: 'ok',
+                msgid: 'MSGID' + Date.now()
+              }
+            }),
+            { headers: { 'Content-Type': 'application/json' } }
+          );
+        } catch (error) {
+          console.error('[第三方API] 发送通知失败:', error);
+          return new Response(
+            JSON.stringify({
+              message: '发送失败',
+              response: {
+                errcode: 1,
+                errmsg: error.message
+              }
+            }),
+            { status: 500, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+      }
+
+      return new Response(
+        JSON.stringify({ message: '仅支持 POST 请求' }),
+        { status: 405, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
 
     if (path === '/login' && method === 'POST') {
-      // 登录限流：窗口期内失败次数达到上限后拒绝请求
-      const rateState = await getLoginRateState(env);
+      const rateKey = getLoginRateKey(request);
+      const rateState = await getLoginRateState(env, rateKey);
       if (rateState.count >= LOGIN_MAX_ATTEMPTS && Date.now() - rateState.windowStart <= LOGIN_WINDOW_MS) {
         return new Response(
           JSON.stringify({ success: false, message: '登录失败次数过多，请 15 分钟后重试' }),
@@ -242,7 +331,7 @@ const api = {
       const passwordValid = usernameValid && body.password && await verifyPassword(body.password, config.ADMIN_PASSWORD);
 
       if (usernameValid && passwordValid) {
-        await resetLoginFailures(env);
+        await resetLoginFailures(env, rateKey);
 
         // 旧明文密码自动升级为哈希存储
         if (!isPasswordHash(config.ADMIN_PASSWORD)) {
@@ -262,12 +351,12 @@ const api = {
           {
             headers: {
               'Content-Type': 'application/json',
-              'Set-Cookie': 'token=' + token + '; HttpOnly; Path=/; SameSite=Strict; Max-Age=86400'
+              'Set-Cookie': 'token=' + token + '; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=86400'
             }
           }
         );
       } else {
-        await recordLoginFailure(env);
+        await recordLoginFailure(env, rateKey);
         return new Response(
           JSON.stringify({ success: false, message: '用户名或密码错误' }),
           { headers: { 'Content-Type': 'application/json' } }
@@ -280,7 +369,7 @@ const api = {
         status: 302,
         headers: {
           'Location': '/',
-          'Set-Cookie': 'token=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0'
+          'Set-Cookie': 'token=; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=0'
         }
       });
     }
@@ -516,171 +605,35 @@ const api = {
     if (path === '/test-notification' && method === 'POST') {
       try {
         const body = await request.json();
+        const nowText = formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
+        const testChannels = {
+          telegram: { label: 'Telegram', fields: ['TG_BOT_TOKEN', 'TG_CHAT_ID'], send: (c, cfg) => sendTelegramNotification('*测试通知*\n\n' + c, cfg) },
+          notifyx: { label: 'NotifyX', fields: ['NOTIFYX_API_KEY'], send: (c, cfg) => sendNotifyXNotification('测试通知', '## 这是一条测试通知\n\n' + c, '测试NotifyX通知功能', cfg) },
+          webhook: { label: 'Webhook ', fields: ['WEBHOOK_URL', 'WEBHOOK_METHOD', 'WEBHOOK_HEADERS', 'WEBHOOK_TEMPLATE'], send: (c, cfg) => sendWebhookNotification('测试通知', c, cfg) },
+          wechatbot: { label: '企业微信机器人', fields: ['WECHATBOT_WEBHOOK', 'WECHATBOT_MSG_TYPE', 'WECHATBOT_AT_MOBILES', 'WECHATBOT_AT_ALL'], send: (c, cfg) => sendWechatBotNotification('测试通知', c, cfg) },
+          email: { label: '邮件', fields: ['RESEND_API_KEY', 'EMAIL_FROM', 'EMAIL_FROM_NAME', 'EMAIL_TO'], send: (c, cfg) => sendEmailNotification('测试通知', c, cfg) },
+          bark: { label: 'Bark', fields: ['BARK_SERVER', 'BARK_DEVICE_KEY', 'BARK_IS_ARCHIVE'], send: (c, cfg) => sendBarkNotification('测试通知', c, cfg) },
+          dingtalk: { label: '钉钉机器人', fields: ['DINGTALK_WEBHOOK', 'DINGTALK_SECRET'], send: (c, cfg) => sendDingtalkNotification('测试通知', c, cfg) },
+          feishu: { label: '飞书机器人', fields: ['FEISHU_WEBHOOK', 'FEISHU_SECRET'], send: (c, cfg) => sendFeishuNotification('测试通知', c, cfg) },
+          serverchan: { label: 'Server酱', fields: ['SERVERCHAN_SENDKEY'], send: (c, cfg) => sendServerchanNotification('测试通知', c, cfg) },
+          pushplus: { label: 'PushPlus', fields: ['PUSHPLUS_TOKEN'], send: (c, cfg) => sendPushplusNotification('测试通知', c, cfg) },
+          wxpusher: { label: 'WxPusher', fields: ['WXPUSHER_APP_TOKEN', 'WXPUSHER_UID'], send: (c, cfg) => sendWxpusherNotification('测试通知', c, cfg) },
+          discord: { label: 'Discord', fields: ['DISCORD_WEBHOOK'], send: (c, cfg) => sendDiscordNotification('测试通知', c, cfg) },
+          slack: { label: 'Slack', fields: ['SLACK_WEBHOOK'], send: (c, cfg) => sendSlackNotification('测试通知', c, cfg) },
+          ntfy: { label: 'ntfy', fields: ['NTFY_SERVER', 'NTFY_TOPIC', 'NTFY_TOKEN'], send: (c, cfg) => sendNtfyNotification('测试通知', c, cfg) },
+          pushover: { label: 'Pushover', fields: ['PUSHOVER_TOKEN', 'PUSHOVER_USER'], send: (c, cfg) => sendPushoverNotification('测试通知', c, cfg) },
+          pushdeer: { label: 'PushDeer', fields: ['PUSHDEER_SERVER', 'PUSHDEER_KEY'], send: (c, cfg) => sendPushdeerNotification('测试通知', c, cfg) }
+        };
+
+        const channel = testChannels[body.type];
         let success = false;
         let message = '';
-
-        if (body.type === 'telegram') {
-          const testConfig = {
-            ...config,
-            TG_BOT_TOKEN: body.TG_BOT_TOKEN,
-            TG_CHAT_ID: body.TG_CHAT_ID
-          };
-
-          const content = '*测试通知*\n\n这是一条测试通知，用于验证Telegram通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendTelegramNotification(content, testConfig);
-          message = success ? 'Telegram通知发送成功' : 'Telegram通知发送失败，请检查配置';
-        } else if (body.type === 'notifyx') {
-          const testConfig = {
-            ...config,
-            NOTIFYX_API_KEY: body.NOTIFYX_API_KEY
-          };
-
-          const title = '测试通知';
-          const content = '## 这是一条测试通知\n\n用于验证NotifyX通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          const description = '测试NotifyX通知功能';
-
-          success = await sendNotifyXNotification(title, content, description, testConfig);
-          message = success ? 'NotifyX通知发送成功' : 'NotifyX通知发送失败，请检查配置';
-        } else if (body.type === 'webhook') {
-          const testConfig = {
-            ...config,
-            WEBHOOK_URL: body.WEBHOOK_URL,
-            WEBHOOK_METHOD: body.WEBHOOK_METHOD,
-            WEBHOOK_HEADERS: body.WEBHOOK_HEADERS,
-            WEBHOOK_TEMPLATE: body.WEBHOOK_TEMPLATE
-          };
-
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证Webhook 通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-
-          success = await sendWebhookNotification(title, content, testConfig);
-          message = success ? 'Webhook 通知发送成功' : 'Webhook 通知发送失败，请检查配置';
-         } else if (body.type === 'wechatbot') {
-          const testConfig = {
-            ...config,
-            WECHATBOT_WEBHOOK: body.WECHATBOT_WEBHOOK,
-            WECHATBOT_MSG_TYPE: body.WECHATBOT_MSG_TYPE,
-            WECHATBOT_AT_MOBILES: body.WECHATBOT_AT_MOBILES,
-            WECHATBOT_AT_ALL: body.WECHATBOT_AT_ALL
-          };
-
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证企业微信机器人功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-
-          success = await sendWechatBotNotification(title, content, testConfig);
-          message = success ? '企业微信机器人通知发送成功' : '企业微信机器人通知发送失败，请检查配置';
-        } else if (body.type === 'email') {
-          const testConfig = {
-            ...config,
-            RESEND_API_KEY: body.RESEND_API_KEY,
-            EMAIL_FROM: body.EMAIL_FROM,
-            EMAIL_FROM_NAME: body.EMAIL_FROM_NAME,
-            EMAIL_TO: body.EMAIL_TO
-          };
-
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证邮件通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-
-          success = await sendEmailNotification(title, content, testConfig);
-          message = success ? '邮件通知发送成功' : '邮件通知发送失败，请检查配置';
-        } else if (body.type === 'bark') {
-          const testConfig = {
-            ...config,
-            BARK_SERVER: body.BARK_SERVER,
-            BARK_DEVICE_KEY: body.BARK_DEVICE_KEY,
-            BARK_IS_ARCHIVE: body.BARK_IS_ARCHIVE
-          };
-
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证Bark通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-
-          success = await sendBarkNotification(title, content, testConfig);
-          message = success ? 'Bark通知发送成功' : 'Bark通知发送失败，请检查配置';
-        } else if (body.type === 'dingtalk') {
-          const testConfig = {
-            ...config,
-            DINGTALK_WEBHOOK: body.DINGTALK_WEBHOOK,
-            DINGTALK_SECRET: body.DINGTALK_SECRET
-          };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证钉钉机器人通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendDingtalkNotification(title, content, testConfig);
-          message = success ? '钉钉机器人通知发送成功' : '钉钉机器人通知发送失败，请检查配置';
-        } else if (body.type === 'feishu') {
-          const testConfig = {
-            ...config,
-            FEISHU_WEBHOOK: body.FEISHU_WEBHOOK,
-            FEISHU_SECRET: body.FEISHU_SECRET
-          };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证飞书机器人通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendFeishuNotification(title, content, testConfig);
-          message = success ? '飞书机器人通知发送成功' : '飞书机器人通知发送失败，请检查配置';
-        } else if (body.type === 'serverchan') {
-          const testConfig = { ...config, SERVERCHAN_SENDKEY: body.SERVERCHAN_SENDKEY };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证 Server酱 通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendServerchanNotification(title, content, testConfig);
-          message = success ? 'Server酱通知发送成功' : 'Server酱通知发送失败，请检查配置';
-        } else if (body.type === 'pushplus') {
-          const testConfig = { ...config, PUSHPLUS_TOKEN: body.PUSHPLUS_TOKEN };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证 PushPlus 通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendPushplusNotification(title, content, testConfig);
-          message = success ? 'PushPlus通知发送成功' : 'PushPlus通知发送失败，请检查配置';
-        } else if (body.type === 'wxpusher') {
-          const testConfig = {
-            ...config,
-            WXPUSHER_APP_TOKEN: body.WXPUSHER_APP_TOKEN,
-            WXPUSHER_UID: body.WXPUSHER_UID
-          };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证 WxPusher 通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendWxpusherNotification(title, content, testConfig);
-          message = success ? 'WxPusher通知发送成功' : 'WxPusher通知发送失败，请检查配置';
-        } else if (body.type === 'discord') {
-          const testConfig = { ...config, DISCORD_WEBHOOK: body.DISCORD_WEBHOOK };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证 Discord 通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendDiscordNotification(title, content, testConfig);
-          message = success ? 'Discord通知发送成功' : 'Discord通知发送失败，请检查配置';
-        } else if (body.type === 'slack') {
-          const testConfig = { ...config, SLACK_WEBHOOK: body.SLACK_WEBHOOK };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证 Slack 通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendSlackNotification(title, content, testConfig);
-          message = success ? 'Slack通知发送成功' : 'Slack通知发送失败，请检查配置';
-        } else if (body.type === 'ntfy') {
-          const testConfig = {
-            ...config,
-            NTFY_SERVER: body.NTFY_SERVER,
-            NTFY_TOPIC: body.NTFY_TOPIC,
-            NTFY_TOKEN: body.NTFY_TOKEN
-          };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证 ntfy 通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendNtfyNotification(title, content, testConfig);
-          message = success ? 'ntfy通知发送成功' : 'ntfy通知发送失败，请检查配置';
-        } else if (body.type === 'pushover') {
-          const testConfig = {
-            ...config,
-            PUSHOVER_TOKEN: body.PUSHOVER_TOKEN,
-            PUSHOVER_USER: body.PUSHOVER_USER
-          };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证 Pushover 通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendPushoverNotification(title, content, testConfig);
-          message = success ? 'Pushover通知发送成功' : 'Pushover通知发送失败，请检查配置';
-        } else if (body.type === 'pushdeer') {
-          const testConfig = {
-            ...config,
-            PUSHDEER_SERVER: body.PUSHDEER_SERVER,
-            PUSHDEER_KEY: body.PUSHDEER_KEY
-          };
-          const title = '测试通知';
-          const content = '这是一条测试通知，用于验证 PushDeer 通知功能是否正常工作。\n\n发送时间: ' + formatTimeInTimezone(new Date(), config?.TIMEZONE || 'UTC', 'datetime');
-          success = await sendPushdeerNotification(title, content, testConfig);
-          message = success ? 'PushDeer通知发送成功' : 'PushDeer通知发送失败，请检查配置';
+        if (channel) {
+          const testConfig = { ...config };
+          for (const key of channel.fields) testConfig[key] = body[key];
+          const content = '这是一条测试通知，用于验证' + channel.label + '通知功能是否正常工作。\n\n发送时间: ' + nowText;
+          success = await channel.send(content, testConfig);
+          message = success ? channel.label + '通知发送成功' : channel.label + '通知发送失败，请检查配置';
         }
 
         return new Response(
@@ -1094,82 +1047,6 @@ const api = {
       }
     }
 
-    // 处理第三方通知API
-    if (path.startsWith('/notify/')) {
-      const pathSegments = path.split('/');
-      // 允许通过路径、Authorization 头或查询参数三种方式传入访问令牌
-      const tokenFromPath = pathSegments[2] || '';
-      const tokenFromHeader = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
-      const tokenFromQuery = url.searchParams.get('token') || '';
-      const providedToken = tokenFromPath || tokenFromHeader || tokenFromQuery;
-      const expectedToken = config.THIRD_PARTY_API_TOKEN || '';
-
-      if (!expectedToken) {
-        return new Response(
-          JSON.stringify({ message: '第三方 API 已禁用，请在后台配置访问令牌后使用' }),
-          { status: 403, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-
-      if (!providedToken || providedToken !== expectedToken) {
-        return new Response(
-          JSON.stringify({ message: '访问未授权，令牌无效或缺失' }),
-          { status: 401, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-
-      if (method === 'POST') {
-        try {
-          const body = await request.json();
-          const title = body.title || '第三方通知';
-          const content = body.content || '';
-
-          if (!content) {
-            return new Response(
-              JSON.stringify({ message: '缺少必填参数 content' }),
-              { status: 400, headers: { 'Content-Type': 'application/json' } }
-            );
-          }
-
-          const config = await getConfig(env);
-          const bodyTagsRaw = Array.isArray(body.tags)
-            ? body.tags
-            : (typeof body.tags === 'string' ? body.tags.split(/[,，\s]+/) : []);
-          const bodyTags = Array.isArray(bodyTagsRaw)
-            ? bodyTagsRaw.filter(tag => typeof tag === 'string' && tag.trim().length > 0).map(tag => tag.trim())
-            : [];
-
-          // 使用多渠道发送通知
-          await sendNotificationToAllChannels(title, content, config, '[第三方API]', {
-            metadata: { tags: bodyTags }
-          });
-
-          return new Response(
-            JSON.stringify({
-              message: '发送成功',
-              response: {
-                errcode: 0,
-                errmsg: 'ok',
-                msgid: 'MSGID' + Date.now()
-              }
-            }),
-            { headers: { 'Content-Type': 'application/json' } }
-          );
-        } catch (error) {
-          console.error('[第三方API] 发送通知失败:', error);
-          return new Response(
-            JSON.stringify({
-              message: '发送失败',
-              response: {
-                errcode: 1,
-                errmsg: error.message
-              }
-            }),
-            { status: 500, headers: { 'Content-Type': 'application/json' } }
-          );
-        }
-      }
-    }
 
     return new Response(
       JSON.stringify({ success: false, message: '未找到请求的资源' }),
@@ -1206,7 +1083,7 @@ async function testSingleSubscriptionNotification(id, env) {
     // 获取日历类型和自动续期状态
     const calendarType = subscription.useLunar ? '农历' : '公历';
     const autoRenewText = subscription.autoRenew ? '是' : '否';
-    const amountText = subscription.amount ? `\n金额: ¥${subscription.amount.toFixed(2)}/周期` : '';
+    const amountText = subscription.amount ? `\n金额: ${Number(subscription.amount).toFixed(2)} ${subscription.currency || 'CNY'}/周期` : '';
     const commonContent = `**订阅详情**
 类型: ${subscription.customType || '其他'}${amountText}
 日历类型: ${calendarType}

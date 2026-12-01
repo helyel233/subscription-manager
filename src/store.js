@@ -38,6 +38,13 @@ async function ensureLegacyMigrated(env) {
   }
 }
 
+const VALID_PERIOD_UNITS = new Set(['day', 'month', 'year']);
+
+function isValidPeriod(value, unit) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 && VALID_PERIOD_UNITS.has(unit);
+}
+
 // 生成唯一 ID（优先使用 crypto.randomUUID）
 function generateId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -111,11 +118,21 @@ async function createSubscription(subscription, env) {
       return { success: false, message: '缺少必填字段' };
     }
 
+    const periodValue = subscription.periodValue !== undefined ? Number(subscription.periodValue) : 1;
+    const periodUnit = subscription.periodUnit || 'month';
+    if (!isValidPeriod(periodValue, periodUnit)) {
+      return { success: false, message: '无效的续订周期' };
+    }
+    subscription.periodValue = periodValue;
+    subscription.periodUnit = periodUnit;
+
     let expiryDate = new Date(subscription.expiryDate);
+    if (isNaN(expiryDate.getTime())) {
+      return { success: false, message: '无效的到期日期' };
+    }
     const config = await getConfig(env);
     const timezone = config?.TIMEZONE || 'UTC';
     const currentTime = getCurrentTimeInTimezone(timezone);
-    
 
     let useLunar = !!subscription.useLunar;
     if (useLunar) {
@@ -124,29 +141,27 @@ async function createSubscription(subscription, env) {
         expiryDate.getMonth() + 1,
         expiryDate.getDate()
       );
-      
-      if (lunar && subscription.periodValue && subscription.periodUnit) {
+      if (lunar) {
         // 如果到期日<=今天，自动推算到下一个周期
         while (expiryDate <= currentTime) {
-          lunar = lunarBiz.addLunarPeriod(lunar, subscription.periodValue, subscription.periodUnit);
+          lunar = lunarBiz.addLunarPeriod(lunar, periodValue, periodUnit);
           const solar = lunarBiz.lunar2solar(lunar);
+          if (!solar) break;
           expiryDate = new Date(solar.year, solar.month - 1, solar.day);
         }
         subscription.expiryDate = expiryDate.toISOString();
       }
-    } else {
-      if (expiryDate < currentTime && subscription.periodValue && subscription.periodUnit) {
-        while (expiryDate < currentTime) {
-          if (subscription.periodUnit === 'day') {
-            expiryDate.setDate(expiryDate.getDate() + subscription.periodValue);
-          } else if (subscription.periodUnit === 'month') {
-            expiryDate.setMonth(expiryDate.getMonth() + subscription.periodValue);
-          } else if (subscription.periodUnit === 'year') {
-            expiryDate.setFullYear(expiryDate.getFullYear() + subscription.periodValue);
-          }
+    } else if (expiryDate < currentTime) {
+      while (expiryDate < currentTime) {
+        if (periodUnit === 'day') {
+          expiryDate.setDate(expiryDate.getDate() + periodValue);
+        } else if (periodUnit === 'month') {
+          expiryDate.setMonth(expiryDate.getMonth() + periodValue);
+        } else if (periodUnit === 'year') {
+          expiryDate.setFullYear(expiryDate.getFullYear() + periodValue);
         }
-        subscription.expiryDate = expiryDate.toISOString();
       }
+      subscription.expiryDate = expiryDate.toISOString();
     }
 
     const reminderSetting = resolveReminderSetting(subscription);
@@ -206,43 +221,52 @@ async function updateSubscription(id, subscription, env) {
       return { success: false, message: '缺少必填字段' };
     }
 
+    const periodValue = subscription.periodValue !== undefined ? Number(subscription.periodValue) : (existing.periodValue || 1);
+    const periodUnit = subscription.periodUnit || existing.periodUnit || 'month';
+    if (!isValidPeriod(periodValue, periodUnit)) {
+      return { success: false, message: '无效的续订周期' };
+    }
+    subscription.periodValue = periodValue;
+    subscription.periodUnit = periodUnit;
+
     let expiryDate = new Date(subscription.expiryDate);
+    if (isNaN(expiryDate.getTime())) {
+      return { success: false, message: '无效的到期日期' };
+    }
     const config = await getConfig(env);
     const timezone = config?.TIMEZONE || 'UTC';
     const currentTime = getCurrentTimeInTimezone(timezone);
 
-let useLunar = !!subscription.useLunar;
-if (useLunar) {
-  let lunar = lunarCalendar.solar2lunar(
-    expiryDate.getFullYear(),
-    expiryDate.getMonth() + 1,
-    expiryDate.getDate()
-  );
-  if (!lunar) {
-    return { success: false, message: '农历日期超出支持范围（1900-2100年）' };
-  }
-  if (lunar && expiryDate < currentTime && subscription.periodValue && subscription.periodUnit) {
-    // 新增：循环加周期，直到 expiryDate > currentTime
-    do {
-      lunar = lunarBiz.addLunarPeriod(lunar, subscription.periodValue, subscription.periodUnit);
-      const solar = lunarBiz.lunar2solar(lunar);
-      expiryDate = new Date(solar.year, solar.month - 1, solar.day);
-    } while (expiryDate < currentTime);
-    subscription.expiryDate = expiryDate.toISOString();
-  }
-} else {
-      if (expiryDate < currentTime && subscription.periodValue && subscription.periodUnit) {
-        while (expiryDate < currentTime) {
-          if (subscription.periodUnit === 'day') {
-            expiryDate.setDate(expiryDate.getDate() + subscription.periodValue);
-          } else if (subscription.periodUnit === 'month') {
-            expiryDate.setMonth(expiryDate.getMonth() + subscription.periodValue);
-          } else if (subscription.periodUnit === 'year') {
-            expiryDate.setFullYear(expiryDate.getFullYear() + subscription.periodValue);
-          }
-        }
+    let useLunar = !!subscription.useLunar;
+    if (useLunar) {
+      let lunar = lunarCalendar.solar2lunar(
+        expiryDate.getFullYear(),
+        expiryDate.getMonth() + 1,
+        expiryDate.getDate()
+      );
+      if (!lunar) {
+        return { success: false, message: '农历日期超出支持范围（1900-2100年）' };
+      }
+      if (expiryDate < currentTime) {
+        do {
+          lunar = lunarBiz.addLunarPeriod(lunar, periodValue, periodUnit);
+          const solar = lunarBiz.lunar2solar(lunar);
+          if (!solar) break;
+          expiryDate = new Date(solar.year, solar.month - 1, solar.day);
+        } while (expiryDate < currentTime);
         subscription.expiryDate = expiryDate.toISOString();
       }
+    } else if (expiryDate < currentTime) {
+      while (expiryDate < currentTime) {
+        if (periodUnit === 'day') {
+          expiryDate.setDate(expiryDate.getDate() + periodValue);
+        } else if (periodUnit === 'month') {
+          expiryDate.setMonth(expiryDate.getMonth() + periodValue);
+        } else if (periodUnit === 'year') {
+          expiryDate.setFullYear(expiryDate.getFullYear() + periodValue);
+        }
+      }
+      subscription.expiryDate = expiryDate.toISOString();
     }
 
     const reminderSource = {
@@ -531,6 +555,8 @@ async function toggleSubscriptionStatus(id, isActive, env) {
 
 
 export {
+  generateId,
+  isValidPeriod,
   getAllSubscriptions,
   getSubscription,
   saveSubscription,
