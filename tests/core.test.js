@@ -9,6 +9,7 @@ import { hashPassword, verifyPassword, isPasswordHash, generateJWT, verifyJWT, g
 import { api, parseWebdavPropfindXml, normalizeWebdavUrl, buildWebdavDirUrl, normalizeWebdavDirName } from '../src/api.js';
 import { createSubscription } from '../src/store.js';
 import { checkExpiringSubscriptions, formatNotificationContent } from '../src/notify.js';
+import { adminPage } from '../src/pages.js';
 
 // ==================== 农历转换 ====================
 
@@ -419,4 +420,13 @@ test('checkExpiringSubscriptions：无未定义引用，可正常执行', async 
 test('formatNotificationContent：按实际币种输出金额', () => {
   const text = formatNotificationContent([makeSub({ amount: 9.99, currency: 'USD', daysRemaining: 1 })], { TIMEZONE: 'UTC' });
   assert.ok(text.includes('9.99 USD/周期'));
+});
+
+test('adminPage 内联脚本不含打包器注入且可解析', () => {
+  const scripts = [...adminPage.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+  assert.ok(scripts.length >= 2);
+  for (const code of scripts) {
+    assert.ok(!code.includes('__name('));
+    assert.doesNotThrow(() => new Function(code));
+  }
 });

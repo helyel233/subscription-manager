@@ -1,5 +1,4 @@
-// 农历转换工具函数（工厂函数便于前端内联复用同一份实现）
-function createLunarModule() {
+// 农历转换工具函数
 const lunarCalendar = {
   // 农历数据 (1900-2100年)
   lunarInfo: [
@@ -206,9 +205,4 @@ const lunarBiz = {
   }
 };
 
-return { lunarCalendar, lunarBiz };
-}
-
-const { lunarCalendar, lunarBiz } = createLunarModule();
-
-export { lunarCalendar, lunarBiz, createLunarModule };
+export { lunarCalendar, lunarBiz };
